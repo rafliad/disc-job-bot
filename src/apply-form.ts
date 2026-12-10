@@ -13,6 +13,11 @@ export function isDiscordId(value: unknown): value is string {
 	return typeof value === 'string' && /^[1-9]\d{16,19}$/.test(value);
 }
 
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export function isApplicationId(value: unknown): value is string {
+	return isDiscordId(value) || (typeof value === 'string' && value.startsWith('mcp:') && uuidV4.test(value.slice(4)));
+}
+
 export function applyModal(id: string, ownerId: string) {
 	const input = (customId: string, label: string, required: boolean, maxLength: number, style = 1) => ({
 		type: 18, label,
@@ -47,23 +52,28 @@ export function parseApplication(data: unknown, ownerId: string): { value: Appli
 		}
 		values[field.custom_id] = field.value.trim();
 	}
-	const company = values.company ?? '';
-	const position = values.position ?? '';
+	return validateApplication(match[1], values, ' Run /apply again.');
+}
+
+export function validateApplication(id: string, values: Partial<Record<'company' | 'position' | 'notes' | 'job_url', string>>, retry = ''): { value: ApplicationInput } | { error: string } {
+	const company = values.company?.trim() ?? '';
+	const position = values.position?.trim() ?? '';
 	if (!company || !position || company.length > 100 || position.length > 100 || /[\u0000-\u001f\u007f]/.test(company + position)) {
-		return { error: 'Company and position are required, each on one line and up to 100 characters. Run /apply again.' };
+		return { error: 'Company and position are required, each on one line and up to 100 characters.' + retry };
 	}
-	const notes = values.notes || null;
-	if (notes && notes.length > 2000) return { error: 'Notes must be at most 2000 characters. Run /apply again.' };
+	const notes = values.notes?.trim() || null;
+	if (notes && notes.length > 2000) return { error: 'Notes must be at most 2000 characters.' + retry };
 	let jobUrl: string | null = null;
-	if (values.job_url) {
+	const rawUrl = values.job_url?.trim();
+	if (rawUrl) {
 		try {
-			const url = new URL(values.job_url);
+			const url = new URL(rawUrl);
 			if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password ||
-				/\s/.test(values.job_url) || url.href.length > 1000) throw new Error('Invalid URL');
+				/\s/.test(rawUrl) || url.href.length > 1000) throw new Error('Invalid URL');
 			jobUrl = url.href;
 		} catch {
-			return { error: 'Job URL must be a valid http:// or https:// address, without login credentials, up to 1000 characters. Run /apply again.' };
+			return { error: 'Job URL must be a valid http:// or https:// address, without login credentials, up to 1000 characters.' + retry };
 		}
 	}
-	return { value: { id: match[1], company, position, jobUrl, notes } };
+	return { value: { id, company, position, jobUrl, notes } };
 }

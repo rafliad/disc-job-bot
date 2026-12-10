@@ -1,3 +1,4 @@
+import { handleTrackerMcp, type McpEnv } from './mcp';
 import { resolveUserForum } from './authorization';
 import { applyModal, isDiscordId, isRecord, parseApplication } from './apply-form';
 import { completeApplication } from './applications';
@@ -26,7 +27,9 @@ function decodeHex(value: string | null | undefined, byteLength: number): Uint8A
 
 export default {
 	async fetch(request, env, ctx): Promise<Response> {
-		if (new URL(request.url).pathname !== '/') {
+		const path = new URL(request.url).pathname;
+		if (path === '/mcp') return handleTrackerMcp(request, env, ctx);
+		if (path !== '/') {
 			return new Response('Not found', { status: 404 });
 		}
 		if (request.method === 'GET') {
@@ -186,4 +189,4 @@ export default {
 
 		return new Response('Unsupported interaction type', { status: 400 });
 	},
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<McpEnv>;

@@ -1,0 +1,138 @@
+import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
+import { afterEach, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import worker from '../src/index';
+import { guildId, ownerId, signedRequest } from './helpers';
+
+const token = '0123456789abcdef'.repeat(4);
+const forum = '333333333333333333';
+const thread = '666666666666666666';
+const bindings = { ...env, TRACKER_MCP_TOKEN: token, TRACKER_MCP_OWNER_ID: ownerId };
+const args = { company: 'Example Co', position: 'Engineer', request_id: '0ce680db-8566-462b-a62e-256ca3e0a448' };
+async function rpc(method: string, params?: unknown, authorization = 'Bearer ' + token, vars = bindings) {
+	const ctx = createExecutionContext();
+	const response = await worker.fetch(new Request<unknown, IncomingRequestCfProperties>('https://example.com/mcp', {
+		method: 'POST',
+		headers: { authorization, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version':'2025-11-25' },
+		body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+	}), vars, ctx);
+	await waitOnExecutionContext(ctx);
+	return response;
+}
+const call = (input: unknown = args) => rpc('tools/call', { name: 'add_application', arguments: input });
+function discord(fail = false) {
+	return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+		const request = new Request(String(input), init);
+		if (request.url.includes('/webhooks/') && request.method === 'PATCH') return Response.json({});
+		if (request.url.endsWith('/channels/' + forum) && request.method === 'GET') return Response.json({
+			id: forum, guild_id: guildId, type: 15, available_tags: [{ id: '444444444444444441', name: 'Applied' }],
+		});
+		if (request.url.endsWith('/channels/' + forum + '/threads') && request.method === 'POST')
+			return Response.json({ id: thread }, { status: fail ? 500 : 201 });
+		throw new Error('Unexpected Discord request');
+	});
+}
+afterEach(() => vi.restoreAllMocks());
+
+it('keeps the route disabled without configuration and rejects missing or incorrect credentials', async () => {
+	expect((await rpc('tools/list', undefined, undefined, { ...bindings, TRACKER_MCP_TOKEN: '' })).status).toBe(404);
+	expect((await rpc('tools/list', undefined, '')).status).toBe(401);
+	expect((await rpc('tools/list', undefined, 'Bearer ' + '1'.repeat(64))).status).toBe(401);
+});
+
+it('initializes and exposes only add_application', async () => {
+	const init = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+	expect(init.status).toBe(200);
+	expect((await init.json<any>()).result.serverInfo.name).toBe('discord-job-tracker');
+	expect((await (await rpc('tools/list')).json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application']);
+});
+
+it.each([{...args, owner_id: '222222222222222222'}, {...args, job_url: 'javascript:alert(1)'}, {...args, company: ' ' }])
+('rejects invalid or owner-selecting arguments before making Discord requests: %j', async (input) => {
+	const mock = discord();
+	const payload = await (await call(input)).json<any>();
+	expect(Boolean(payload.error || payload.result?.isError)).toBe(true);
+	expect(mock).not.toHaveBeenCalled();
+	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM applications').first('n')).toBe(0);
+});
+
+it('saves to the configured owner’s Forum, returns a post link and deduplicates the same request ID', async () => {
+	const mock = discord();
+	for (let n = 0; n < 2; n++) {
+		const payload = await (await call({ ...args, job_url: 'https://example.com/jobs/1', notes: 'Portfolio included' })).json<any>();
+		expect(payload.result.structuredContent).toMatchObject({ post_url: `https://discord.com/channels/${guildId}/${thread}` });
+	}
+	expect(mock).toHaveBeenCalledTimes(2);
+	expect(await env.disc_tracker_db.prepare('SELECT * FROM applications').first()).toMatchObject({
+		id: 'mcp:' + args.request_id, owner_discord_id: ownerId, discord_thread_id: thread, company: 'Example Co', status: 'Applied', notes: 'Portfolio included',
+	});
+	const options = [{ type: 3, name: 'application', value: 'mcp:' + args.request_id }];
+	for (const name of ['edit', 'status', 'delete']) {
+		const ctx = createExecutionContext();
+		const data = { type: 1, name, options: name === 'status' ? [...options, { type: 3, name: 'status', value: 'Applied' }] : options };
+		const result = await worker.fetch(await signedRequest(JSON.stringify({
+			type: 2, id: '888888888888888888', application_id: env.DISCORD_APPLICATION_ID, guild_id: guildId, member: { user: { id: ownerId } }, token, data,
+		})), env, ctx);
+		const body = await result.json<any>();
+		await waitOnExecutionContext(ctx);
+		if (name === 'delete') expect(body.data.components[0].components[0].label).toBe('Delete');
+		if (name === 'edit') expect(body.data.components[0].component.value).toBe(args.company);
+		if (name === 'status') {
+			expect(body.type).toBe(5);
+			const reply = mock.mock.calls.find(([url]) => String(url).includes('/webhooks/'));
+			expect(JSON.parse(String(reply?.[1]?.body)).content).toContain('Already Applied');
+		}
+	}
+});
+
+it('returns an error and keeps the pending record if Discord does not confirm creation', async () => {
+	const mock = discord(true);
+	for (let n = 0; n < 2; n++) {
+		const payload = await (await call()).json<any>();
+		expect(payload.result.isError).toBe(true);
+		expect(payload.result.content[0].text).toContain('Reference:');
+	}
+	expect(mock).toHaveBeenCalledTimes(2);
+	expect(await env.disc_tracker_db.prepare('SELECT discord_thread_id FROM applications').first()).toEqual({ discord_thread_id: null });
+});
+
+
+it('connects and calls the write tool through the MCP SDK client', async () => {
+	discord();
+	const client = new Client({ name: 'tracker-test', version: '1.0.0' });
+	const transport = new StreamableHTTPClientTransport(new URL('https://example.com/mcp'), {
+		requestInit: { headers: { authorization: 'Bearer ' + token } },
+		fetch: async (input, init) => worker.fetch(new Request<unknown, IncomingRequestCfProperties>(input, { method: init?.method, headers: init?.headers, body: init?.body, signal: init?.signal }), bindings, createExecutionContext()),
+	});
+	try {
+		await client.connect(transport);
+		expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['add_application']);
+		const result = await client.callTool({ name: 'add_application', arguments: args });
+		expect(result.isError).toBeFalsy();
+		expect(result.structuredContent).toMatchObject({ post_url: `https://discord.com/channels/${guildId}/${thread}` });
+	} finally {
+		await client.close();
+	}
+});
+
+it('does not recreate an application after a completed deletion receipt', async () => {
+	const mock = discord();
+	await env.disc_tracker_db.prepare(`INSERT INTO application_deletions
+		(id, application_id, owner_discord_id, forum_channel_id, discord_thread_id, details_version,
+		 status, application_updated_at, expires_at, state)
+		VALUES ('111111111111111113', ?, ?, ?, ?, 0, 'Applied', '2026-12-10', 0, 'complete')`)
+		.bind('mcp:' + args.request_id, ownerId, forum, thread).run();
+	const payload = await (await call()).json<any>();
+	expect(payload.result.isError).toBe(true);
+	expect(payload.result.content[0].text).toContain('was deleted');
+	expect(mock).not.toHaveBeenCalled();
+});
+
+it('does not open an event stream for a stateless connection', async () => {
+	const response = await worker.fetch(new Request<unknown, IncomingRequestCfProperties>('https://example.com/mcp', {
+		headers: { authorization: 'Bearer ' + token, accept: 'text/event-stream' },
+	}), bindings, createExecutionContext());
+	expect(response.status).toBe(405);
+	expect(response.headers.get('allow')).toBe('POST');
+});

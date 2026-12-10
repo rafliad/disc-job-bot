@@ -10,8 +10,15 @@ function postLink(env: Env, threadId: string) {
 	return `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${threadId}`;
 }
 
-/** Claim a modal once before external writes. The existing primary key is the deduplication key. */
-export async function saveApplication(input: ApplicationInput, user: UserForum, env: Env): Promise<string> {
+type SaveResult = { message: string; postUrl?: string };
+const failure = (message: string): SaveResult => ({ message });
+
+/** Claim the application ID before writing to Discord so retries do not create another post. */
+export async function saveApplication(input: ApplicationInput, user: UserForum, env: Env): Promise<SaveResult> {
+	const saved = (message: string, threadId: string): SaveResult => {
+		const postUrl = postLink(env, threadId);
+		return { message: message + ' ' + postUrl, postUrl };
+	};
 	const db = env.disc_tracker_db;
 	const appliedAt = new Intl.DateTimeFormat('en-CA', {
 		timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -26,15 +33,15 @@ export async function saveApplication(input: ApplicationInput, user: UserForum, 
 		if (inserted.meta.changes === 0) {
 			const existing = await db.prepare('SELECT discord_thread_id, status FROM applications WHERE id = ? AND owner_discord_id = ?')
 				.bind(input.id, user.ownerDiscordId).first<{ discord_thread_id: string | null; status: string }>();
-			if (existing?.discord_thread_id) return `This application is already saved — ${existing.status}. ${postLink(env, existing.discord_thread_id)}`;
+			if (existing?.discord_thread_id) return saved(`This application is already saved — ${existing.status}.`, existing.discord_thread_id);
 			const removed = await db.prepare(`SELECT id FROM application_deletions
 				WHERE application_id = ? AND owner_discord_id = ? AND state = 'complete' LIMIT 1`)
 				.bind(input.id, user.ownerDiscordId).first();
-			if (removed) return 'This application was deleted. Use /apply to start a new application.';
-			return `This application is still processing or needs checking. Do not submit again until checked. Reference: ${input.id}.`;
+			if (removed) return failure('This application was deleted. Start a new application if needed.');
+			return failure(`This application is still processing or needs checking. Do not submit again until checked. Reference: ${input.id}.`);
 		}
 	} catch {
-		return 'Database could not save the application. Check the D1 setup, then try again.';
+		return failure('Database could not save the application. Check the D1 setup, then try again.');
 	}
 
 	let creationAttempted = false;
@@ -67,17 +74,17 @@ export async function saveApplication(input: ApplicationInput, user: UserForum, 
 		const linked = await db.prepare(`UPDATE applications SET discord_thread_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 			WHERE id = ? AND owner_discord_id = ? AND discord_thread_id IS NULL`).bind(threadId, input.id, user.ownerDiscordId).run();
 		if (linked.meta.changes !== 1) throw new Error('Application could not be linked');
-		return `Application saved — Applied. ${postLink(env, threadId)}`;
+		return saved('Application saved — Applied.', threadId);
 	} catch (error) {
-		if (threadId) return `Your Forum post was created, but its database link could not be saved. Do not submit again. ${postLink(env, threadId)} Reference: ${input.id}.`;
-		if (creationAttempted) return `Discord's result could not be confirmed. Check your Forum. Do not submit again until checked. Reference: ${input.id}.`;
+		if (threadId) return failure(`Your Forum post was created, but its database link could not be saved. Do not submit again. ${postLink(env, threadId)} Reference: ${input.id}.`);
+		if (creationAttempted) return failure(`Discord's result could not be confirmed. Check your Forum. Do not submit again until checked. Reference: ${input.id}.`);
 		try {
 			await db.prepare('DELETE FROM applications WHERE id = ? AND owner_discord_id = ? AND discord_thread_id IS NULL')
 				.bind(input.id, user.ownerDiscordId).run();
 		} catch {
-			return `The application could not be posted and its pending record needs checking. Do not submit again until checked. Reference: ${input.id}.`;
+			return failure(`The application could not be posted and its pending record needs checking. Do not submit again until checked. Reference: ${input.id}.`);
 		}
-		return error instanceof UserFacingError ? error.message : 'Could not read your Forum. Check bot access and try again.';
+		return failure(error instanceof UserFacingError ? error.message : 'Could not read your Forum. Check bot access and try again.');
 	}
 }
 
@@ -85,7 +92,7 @@ export async function saveApplication(input: ApplicationInput, user: UserForum, 
 export async function completeApplication(input: ApplicationInput, user: UserForum, interactionToken: string, env: Env): Promise<void> {
 	let content: string;
 	try {
-		content = await saveApplication(input, user, env);
+		content = (await saveApplication(input, user, env)).message;
 	} catch {
 		content = 'The application could not be completed. Check your Forum before trying again.';
 	}
