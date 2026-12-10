@@ -41,6 +41,49 @@ the Worker redirect option and correcting the private Forum mapping. M6 `/status
 was merged and the owner confirmed the MVP works. The `/edit` upgrade is also
 merged. Live verification of `/delete` follows its deployment.
 
+## Log an application from Codex (optional MCP)
+
+The Worker serves `/mcp` with one tool, `add_application`. It logs an already
+submitted application with company, position, optional job URL and notes in the
+same D1 table and Forum used by `/apply`. The result includes the Discord post
+link. Entries created via MCP can be managed with the existing Discord commands.
+
+The endpoint stays disabled until both optional secrets are set. The token is
+for this tracker only; the Worker uses the configured Discord user ID and the
+existing `USER_FORUM_MAP` to pick the Forum. The caller cannot select an owner.
+The service uses local Codex bearer-token configuration. ChatGPT web plugin
+authentication needs a separate OAuth integration, which this version does not
+provide.
+
+After merging and pulling, run `npm ci` and `npm run deploy`. This upgrade
+does not add a migration or Discord command. Migration 0004 from the existing
+delete upgrade must already be applied.
+
+In PowerShell, from the project folder:
+
+```powershell
+$env:TRACKER_MCP_TOKEN = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
+$env:TRACKER_MCP_TOKEN | npx wrangler secret put TRACKER_MCP_TOKEN
+npx wrangler secret put TRACKER_MCP_OWNER_ID
+```
+
+Enter your own Discord user ID when prompted. Keep the token private. Launch
+Codex from the PowerShell session containing the token, or configure it as a
+private user environment variable and restart your Codex client. Add this to
+your user `~/.codex/config.toml`, replacing the placeholder with your Worker URL:
+
+```toml
+[mcp_servers.job_tracker]
+url = "https://YOUR_WORKER.workers.dev/mcp"
+bearer_token_env_var = "TRACKER_MCP_TOKEN"
+```
+
+In a new Codex session, ask to log a disposable application and verify the
+returned post link. The tool requires a random UUID v4 request ID; the tool
+description tells the agent to create it and reuse it for retries of the same
+submission. A different request ID can create a separate entry. If the tool
+reports an uncertain outcome, check the Forum and database before retrying.
+
 ## Deploy and try `/delete`
 
 After merging, run from the project folder:

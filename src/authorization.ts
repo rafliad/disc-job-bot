@@ -15,6 +15,11 @@ export function resolveUserForum(interaction: unknown, env: Pick<Env, 'DISCORD_G
 	const user = member.user;
 	if (typeof user !== 'object' || user === null || !('id' in user) || typeof user.id !== 'string') return null;
 
+	return forumForOwner(user.id, env);
+}
+
+export function forumForOwner(owner: string, env: Pick<Env, 'USER_FORUM_MAP'>): UserForum | null {
+	if (!/^[1-9]\d{16,19}$/.test(owner)) return null;
 	let mapping: unknown;
 	try {
 		mapping = JSON.parse(env.USER_FORUM_MAP);
@@ -22,8 +27,8 @@ export function resolveUserForum(interaction: unknown, env: Pick<Env, 'DISCORD_G
 		return null;
 	}
 	if (typeof mapping !== 'object' || mapping === null || Array.isArray(mapping)) return null;
-	if (!Object.hasOwn(mapping, user.id)) return null;
-	const forumChannelId = (mapping as Record<string, unknown>)[user.id];
+	if (!Object.hasOwn(mapping, owner)) return null;
+	const forumChannelId = (mapping as Record<string, unknown>)[owner];
 	if (typeof forumChannelId !== 'string' || !/^[1-9]\d{16,19}$/.test(forumChannelId)) return null;
-	return { ownerDiscordId: user.id, forumChannelId };
+	return { ownerDiscordId: owner, forumChannelId };
 }

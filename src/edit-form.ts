@@ -1,10 +1,10 @@
-import { applyModal, isDiscordId, isRecord, parseApplication, type ApplicationInput } from './apply-form';
+import { applyModal, isApplicationId, isRecord, parseApplication, type ApplicationInput } from './apply-form';
 
 export interface EditInput { formId: string; details: ApplicationInput }
 export function parseEditOptions(data: unknown): string | null {
 	if (!isRecord(data) || !Array.isArray(data.options) || data.options.length !== 1) return null;
 	const option = data.options[0];
-	return isRecord(option) && option.type === 3 && option.name === 'application' && option.focused !== true && isDiscordId(option.value)
+	return isRecord(option) && option.type === 3 && option.name === 'application' && option.focused !== true && isApplicationId(option.value)
 		? option.value : null;
 }
 

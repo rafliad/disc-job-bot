@@ -1,4 +1,4 @@
-import { isDiscordId, isRecord } from './apply-form';
+import { isApplicationId, isRecord } from './apply-form';
 import type { UserForum } from './authorization';
 
 export const statuses = ['Applied', 'Screening', 'Assessment', 'Interview', 'Offer', 'Rejected', 'Withdrawn'] as const;
@@ -19,7 +19,7 @@ export function parseStatusOptions(data: unknown): StatusInput | null {
 	}
 	const applicationId = values.get('application');
 	const status = values.get('status');
-	return isDiscordId(applicationId) && isStatus(status) ? { applicationId, status } : null;
+	return isApplicationId(applicationId) && isStatus(status) ? { applicationId, status } : null;
 }
 
 export async function autocompleteApplications(data: unknown, user: UserForum, env: Env, command: 'status' | 'edit' | 'delete' = 'status'): Promise<Response> {
