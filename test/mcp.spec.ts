@@ -41,11 +41,11 @@ it('keeps the route disabled without configuration and rejects missing or incorr
 	expect((await rpc('tools/list', undefined, 'Bearer ' + '1'.repeat(64))).status).toBe(401);
 });
 
-it('initializes and exposes only add_application', async () => {
+it('initializes and exposes both tracker tools', async () => {
 	const init = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
 	expect(init.status).toBe(200);
 	expect((await init.json<any>()).result.serverInfo.name).toBe('discord-job-tracker');
-	expect((await (await rpc('tools/list')).json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application']);
+	expect((await (await rpc('tools/list')).json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status']);
 });
 
 it.each([{...args, owner_id: '222222222222222222'}, {...args, job_url: 'javascript:alert(1)'}, {...args, company: ' ' }])
@@ -107,7 +107,7 @@ it('connects and calls the write tool through the MCP SDK client', async () => {
 	});
 	try {
 		await client.connect(transport);
-		expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['add_application']);
+		expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['add_application', 'update_application_status']);
 		const result = await client.callTool({ name: 'add_application', arguments: args });
 		expect(result.isError).toBeFalsy();
 		expect(result.structuredContent).toMatchObject({ post_url: `https://discord.com/channels/${guildId}/${thread}` });
@@ -148,7 +148,7 @@ it.each([[ownerLink, ownerId, forum], [friendLink, friendId, friendForum]])(
 	'uses the owner of the private URL without an Authorization header', async (key, owner, targetForum) => {
 		const mock = discord(false, targetForum);
 		const tools = await rpc('tools/list', undefined, '', linked, '/mcp/' + key);
-		expect((await tools.json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application']);
+		expect((await tools.json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status']);
 		const response = await linkCall(key);
 		expect((await response.json<any>()).result.structuredContent.post_url).toContain(thread);
 		expect(mock).toHaveBeenCalledTimes(2);
@@ -191,7 +191,7 @@ it('connects through the SDK with only the URL', async () => {
 	});
 	try {
 		await client.connect(transport);
-		expect((await client.listTools()).tools.map(t => t.name)).toEqual(['add_application']);
+		expect((await client.listTools()).tools.map(t => t.name)).toEqual(['add_application', 'update_application_status']);
 		expect((await client.callTool({ name: 'add_application', arguments: args })).isError).toBeFalsy();
 	} finally {
 		await client.close();
@@ -262,4 +262,122 @@ it('claims only one row and creates one post for concurrent requests with differ
 	await Promise.all([call({ ...args, job_url: duplicateUrl }), call({ ...args, request_id: freshId, job_url: duplicateUrl })]);
 	expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM applications').first('n')).toBe(1);
+});
+
+const statusId = '333333333333333331';
+const secondId = '333333333333333332';
+const secondThread = '666666666666666667';
+const statusArgs = { status: 'Interview', request_id: freshId };
+async function updateStatus(target: object, key = ownerLink) {
+	return (await (await rpc('tools/call', {
+		name: 'update_application_status', arguments: { ...statusArgs, ...target },
+	}, '', linked, '/mcp/' + key)).json<any>()).result;
+}
+async function seedSecondStatus(owner = ownerId) {
+	await env.disc_tracker_db.prepare(`INSERT INTO applications
+		(id, owner_discord_id, forum_channel_id, company, position, discord_thread_id, applied_at, notes)
+		VALUES (?, ?, ?, 'Example Co', 'Designer', ?, '2026-12-10', 'Private note')`)
+		.bind(secondId, owner, owner === ownerId ? forum : friendForum, secondThread).run();
+}
+
+it('returns matches for an ambiguous company and does not touch the Forum or D1', async () => {
+	await seedDuplicate();
+	await seedSecondStatus();
+	const mock = discord();
+	const result = await updateStatus({ company: ' example co ' });
+	expect(result.structuredContent).toMatchObject({ outcome: 'ambiguous', matches: [
+		expect.objectContaining({ application_id: statusId, position: 'Engineer', status: 'Applied' }),
+		expect.objectContaining({ application_id: secondId, position: 'Designer', status: 'Applied' }),
+	] });
+	expect(JSON.stringify(result)).not.toContain('Private note');
+	expect(mock).not.toHaveBeenCalled();
+	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM status_changes').first('n')).toBe(0);
+});
+
+it('cannot look up an application from another link by company, position, or ID', async () => {
+	await seedSecondStatus(friendId);
+	const mock = discord();
+	for (const selector of [{ company: 'Example Co', position: 'Designer' }, { application_id: secondId }]) {
+		expect((await updateStatus(selector)).structuredContent).toEqual({ outcome: 'not_found' });
+	}
+	expect(mock).not.toHaveBeenCalled();
+	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM status_changes').first('n')).toBe(0);
+});
+
+it('updates the chosen role in D1 and Discord and does not post history on a replay', async () => {
+	await seedDuplicate();
+	await seedSecondStatus();
+	const interviewTag = '444444444444444442';
+	const historyId = '777777777777777777';
+	const mock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+		const path = new URL(String(input)).pathname;
+		const method = init?.method;
+		if (path.endsWith('/channels/' + forum) && method === 'GET') return Response.json({
+			id: forum, guild_id: guildId, type: 15, available_tags: [{ id: interviewTag, name: 'Interview' }],
+		});
+		if (path.endsWith('/channels/' + thread) && method === 'GET') return Response.json({
+			id: thread, guild_id: guildId, type: 11, parent_id: forum, applied_tags: [],
+			thread_metadata: { archived: false, locked: false },
+		});
+		if (path.endsWith('/channels/' + thread) && method === 'PATCH') return Response.json({});
+		if (path.endsWith('/messages/' + thread) && method === 'PATCH') return Response.json({});
+		if (path.endsWith('/channels/' + thread + '/messages') && method === 'POST') return Response.json({ id: historyId });
+		throw new Error('Unexpected Discord request');
+	});
+	const resolved = await updateStatus({ company: 'example co', position: 'Engineer' });
+	expect(resolved.structuredContent).toMatchObject({ outcome: 'matched', match: {
+		application_id: statusId, position: 'Engineer', status: 'Applied',
+	} });
+	expect(mock).not.toHaveBeenCalled();
+	const result = await updateStatus({ application_id: statusId });
+	expect(result.structuredContent).toMatchObject({ outcome: 'updated', application_id: statusId, status: 'Interview', post_url: expect.stringContaining(thread) });
+	expect((await updateStatus({ application_id: statusId })).structuredContent).toMatchObject({ outcome: 'already_completed' });
+	expect((await updateStatus({ application_id: secondId })).isError).toBe(true);
+	expect(mock).toHaveBeenCalledTimes(5);
+	const tagUpdate = mock.mock.calls.find(([url, init]) => String(url).endsWith('/channels/' + thread) && init?.method === 'PATCH');
+	expect(JSON.parse(String(tagUpdate?.[1]?.body))).toMatchObject({ applied_tags: [interviewTag] });
+	const starter = mock.mock.calls.find(([url, init]) => String(url).endsWith('/messages/' + thread) && init?.method === 'PATCH');
+	expect(String(starter?.[1]?.body)).toContain('Interview');
+	const history = mock.mock.calls.filter(([, init]) => init?.method === 'POST');
+	expect(history).toHaveLength(1);
+	const body = JSON.parse(String(history[0][1]?.body));
+	expect(body).toMatchObject({ content: 'Applied → Interview', enforce_nonce: true });
+	expect(body.nonce).toMatch(/^m:[A-Za-z0-9_-]{22}$/);
+	expect(await env.disc_tracker_db.prepare('SELECT status FROM applications WHERE id = ?').bind(statusId).first('status')).toBe('Interview');
+	expect(await env.disc_tracker_db.prepare('SELECT status FROM applications WHERE id = ?').bind(secondId).first('status')).toBe('Applied');
+	expect(await env.disc_tracker_db.prepare('SELECT state, history_message_id FROM status_changes').first()).toEqual({ state: 'complete', history_message_id: historyId });
+});
+
+it('does not post history when the selected application is already at the requested status', async () => {
+	await seedDuplicate();
+	const mock = discord();
+	expect((await updateStatus({ application_id: statusId, status: 'Applied' })).structuredContent)
+		.toMatchObject({ outcome: 'unchanged', application_id: statusId, status: 'Applied' });
+	expect(mock).not.toHaveBeenCalled();
+});
+
+it('reports an error and leaves the previous status intact when Discord cannot confirm the post', async () => {
+	await seedDuplicate();
+	const mock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({}, { status: 404 }));
+	const result = await updateStatus({ application_id: statusId });
+	expect(result.isError).toBe(true);
+	expect(result.structuredContent).toBeUndefined();
+	expect(mock.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+	expect(await env.disc_tracker_db.prepare('SELECT status, status_change_id FROM applications').first())
+		.toEqual({ status: 'Applied', status_change_id: null });
+});
+
+it('cannot retarget an exact update retry after its application is removed', async () => {
+	await seedDuplicate();
+	await seedSecondStatus();
+	const mock = discord();
+	expect((await updateStatus({ application_id: statusId, status: 'Applied' })).structuredContent)
+		.toMatchObject({ outcome: 'unchanged' });
+	await env.disc_tracker_db.prepare('DELETE FROM applications WHERE id = ?').bind(statusId).run();
+	expect((await updateStatus({ application_id: statusId, status: 'Applied' })).structuredContent)
+		.toEqual({ outcome: 'not_found' });
+	expect((await updateStatus({ company: 'Example Co' })).structuredContent)
+		.toMatchObject({ outcome: 'matched', match: { application_id: secondId } });
+	expect(mock).not.toHaveBeenCalled();
+	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM status_changes').first('n')).toBe(0);
 });

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { isRecord, validateApplication } from './apply-form';
 import { saveApplication } from './applications';
 import { forumForOwner } from './authorization';
+import { registerMcpStatus } from './mcp-status';
 
 // Optional secrets: existing Discord deployments do not need to enable MCP.
 export type McpEnv = Env & { TRACKER_MCP_TOKEN?: string; TRACKER_MCP_OWNER_ID?: string; TRACKER_MCP_LINKS?: string };
@@ -74,6 +75,7 @@ export async function handleTrackerMcp(request: Request, env: McpEnv, ctx: Execu
 			return { isError: true, content: [{ type: 'text', text: 'Could not confirm the save. Check the tracker before retrying with the same request ID.' }] };
 		}
 	});
+	registerMcpStatus(server, user, env, ctx);
 	const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true, maxRequestBodySize: 32 * 1024 });
 	await server.connect(transport);
 	return transport.handleRequest(request);
