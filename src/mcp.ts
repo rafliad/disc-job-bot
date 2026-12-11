@@ -1,26 +1,46 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { z } from 'zod';
-import { validateApplication } from './apply-form';
+import { isRecord, validateApplication } from './apply-form';
 import { saveApplication } from './applications';
 import { forumForOwner } from './authorization';
 
 // Optional secrets: existing Discord deployments do not need to enable MCP.
-export type McpEnv = Env & { TRACKER_MCP_TOKEN?: string; TRACKER_MCP_OWNER_ID?: string };
+export type McpEnv = Env & { TRACKER_MCP_TOKEN?: string; TRACKER_MCP_OWNER_ID?: string; TRACKER_MCP_LINKS?: string };
 const tokenFormat = /^[0-9a-f]{64}$/;
 const encoder = new TextEncoder();
 
-export async function handleTrackerMcp(request: Request, env: McpEnv, ctx: ExecutionContext): Promise<Response> {
-	const secret = env.TRACKER_MCP_TOKEN;
-	const owner = env.TRACKER_MCP_OWNER_ID;
-	if (!secret || !tokenFormat.test(secret) || !owner) return new Response('Not found', { status: 404 });
-	const presented = /^Bearer ([0-9a-f]{64})$/i.exec(request.headers.get('Authorization') ?? '')?.[1];
-	if (!presented || !crypto.subtle.timingSafeEqual(encoder.encode(presented), encoder.encode(secret))) {
-		return new Response('Unauthorized', { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
+function ownerForLink(link: string, env: McpEnv): string | undefined {
+	if (!tokenFormat.test(link) || !env.TRACKER_MCP_LINKS) return;
+	try {
+		const links: unknown = JSON.parse(env.TRACKER_MCP_LINKS);
+		if (!isRecord(links)) return;
+		const encoded = encoder.encode(link);
+		const matches = Object.entries(links).filter(([, key]) =>
+			typeof key === 'string' && tokenFormat.test(key) && crypto.subtle.timingSafeEqual(encoded, encoder.encode(key)));
+		return matches.length === 1 ? matches[0][0] : undefined;
+	} catch {
+		return;
 	}
-	const user = forumForOwner(owner, env);
-	if (!user) return new Response('Tracker owner is not configured', { status: 503 });
-	// This is a local-client endpoint; browser-originated calls are not supported.
+}
+
+export async function handleTrackerMcp(request: Request, env: McpEnv, ctx: ExecutionContext, link?: string): Promise<Response> {
+	let owner: string | undefined;
+	if (link !== undefined) {
+		owner = ownerForLink(link, env);
+	} else {
+		const secret = env.TRACKER_MCP_TOKEN;
+		owner = env.TRACKER_MCP_OWNER_ID;
+		if (!secret || !tokenFormat.test(secret) || !owner) return new Response('Not found', { status: 404 });
+		const presented = /^Bearer ([0-9a-f]{64})$/i.exec(request.headers.get('Authorization') ?? '')?.[1];
+		if (!presented || !crypto.subtle.timingSafeEqual(encoder.encode(presented), encoder.encode(secret))) {
+			return new Response('Unauthorized', { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
+		}
+	}
+	const user = owner && forumForOwner(owner, env);
+	if (!user) return link !== undefined ? new Response('Not found', { status: 404 })
+		: new Response('Tracker owner is not configured', { status: 503 });
+	// ChatGPT and Codex call from their servers or native clients; reject browser-originated requests.
 	if (request.headers.has('Origin')) return new Response('Origin not allowed', { status: 403 });
 	if (request.method !== 'POST') return new Response('Method not allowed', { status: 405, headers: { Allow: 'POST' } });
 	const server = new McpServer({ name: 'discord-job-tracker', version: '1.0.0' });
@@ -35,7 +55,9 @@ export async function handleTrackerMcp(request: Request, env: McpEnv, ctx: Execu
 		}),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 	}, async ({ request_id, ...details }) => {
-		const validated = validateApplication('mcp:' + request_id.toLowerCase(), details);
+		// Link IDs are namespaced by owner, so the same UUID cannot collide across links.
+		const prefix = link === undefined ? 'mcp:' : `mcp:${user.ownerDiscordId}:`;
+		const validated = validateApplication(prefix + request_id.toLowerCase(), details);
 		if ('error' in validated) return { isError: true, content: [{ type: 'text', text: validated.error }] };
 		try {
 			const save = saveApplication(validated.value, user, env);

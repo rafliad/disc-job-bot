@@ -3,16 +3,16 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import worker from '../src/index';
-import { guildId, ownerId, signedRequest } from './helpers';
+import { friendId, guildId, ownerId, signedRequest } from './helpers';
 
 const token = '0123456789abcdef'.repeat(4);
 const forum = '333333333333333333';
 const thread = '666666666666666666';
 const bindings = { ...env, TRACKER_MCP_TOKEN: token, TRACKER_MCP_OWNER_ID: ownerId };
 const args = { company: 'Example Co', position: 'Engineer', request_id: '0ce680db-8566-462b-a62e-256ca3e0a448' };
-async function rpc(method: string, params?: unknown, authorization = 'Bearer ' + token, vars = bindings) {
+async function rpc(method: string, params?: unknown, authorization = 'Bearer ' + token, vars: Parameters<typeof worker.fetch>[1] = bindings, path = '/mcp') {
 	const ctx = createExecutionContext();
-	const response = await worker.fetch(new Request<unknown, IncomingRequestCfProperties>('https://example.com/mcp', {
+	const response = await worker.fetch(new Request<unknown, IncomingRequestCfProperties>('https://example.com' + path, {
 		method: 'POST',
 		headers: { authorization, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version':'2025-11-25' },
 		body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -21,15 +21,15 @@ async function rpc(method: string, params?: unknown, authorization = 'Bearer ' +
 	return response;
 }
 const call = (input: unknown = args) => rpc('tools/call', { name: 'add_application', arguments: input });
-function discord(fail = false) {
+function discord(fail = false, targetForum = forum, targetThread = thread) {
 	return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
 		const request = new Request(String(input), init);
 		if (request.url.includes('/webhooks/') && request.method === 'PATCH') return Response.json({});
-		if (request.url.endsWith('/channels/' + forum) && request.method === 'GET') return Response.json({
-			id: forum, guild_id: guildId, type: 15, available_tags: [{ id: '444444444444444441', name: 'Applied' }],
+		if (request.url.endsWith('/channels/' + targetForum) && request.method === 'GET') return Response.json({
+			id: targetForum, guild_id: guildId, type: 15, available_tags: [{ id: '444444444444444441', name: 'Applied' }],
 		});
-		if (request.url.endsWith('/channels/' + forum + '/threads') && request.method === 'POST')
-			return Response.json({ id: thread }, { status: fail ? 500 : 201 });
+		if (request.url.endsWith('/channels/' + targetForum + '/threads') && request.method === 'POST')
+			return Response.json({ id: targetThread }, { status: fail ? 500 : 201 });
 		throw new Error('Unexpected Discord request');
 	});
 }
@@ -135,4 +135,65 @@ it('does not open an event stream for a stateless connection', async () => {
 	}), bindings, createExecutionContext());
 	expect(response.status).toBe(405);
 	expect(response.headers.get('allow')).toBe('POST');
+});
+
+const ownerLink = 'a'.repeat(64);
+const friendLink = 'b'.repeat(64);
+const friendForum = '444444444444444444';
+const linked = { ...env, TRACKER_MCP_LINKS: JSON.stringify({ [ownerId]: ownerLink, [friendId]: friendLink }) };
+const linkCall = (key: string, input: unknown = args, vars = linked) =>
+	rpc('tools/call', { name: 'add_application', arguments: input }, '', vars, '/mcp/' + key);
+
+it.each([[ownerLink, ownerId, forum], [friendLink, friendId, friendForum]])(
+	'uses the owner of the private URL without an Authorization header', async (key, owner, targetForum) => {
+		const mock = discord(false, targetForum);
+		const tools = await rpc('tools/list', undefined, '', linked, '/mcp/' + key);
+		expect((await tools.json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application']);
+		const response = await linkCall(key);
+		expect((await response.json<any>()).result.structuredContent.post_url).toContain(thread);
+		expect(mock).toHaveBeenCalledTimes(2);
+		expect(await env.disc_tracker_db.prepare('SELECT owner_discord_id, forum_channel_id FROM applications').first()).toEqual({
+			owner_discord_id: owner, forum_channel_id: targetForum,
+		});
+	});
+
+it('rejects unknown, ambiguous, or unmapped links and ignores tool-supplied owner/channel overrides', async () => {
+	const mock = discord();
+	expect((await linkCall('c'.repeat(64))).status).toBe(404);
+	expect((await linkCall(ownerLink, args, { ...linked, TRACKER_MCP_LINKS: JSON.stringify({ [ownerId]: ownerLink, [friendId]: ownerLink }) })).status).toBe(404);
+	expect((await linkCall(ownerLink, args, { ...linked, USER_FORUM_MAP: '{}' })).status).toBe(404);
+	const rejected = await (await linkCall(ownerLink, { ...args, owner_id: friendId, channel_id: friendForum })).json<any>();
+	expect(Boolean(rejected.error || rejected.result?.isError)).toBe(true);
+	expect(mock).not.toHaveBeenCalled();
+});
+
+it('deduplicates a retry within one link without colliding with the other owner', async () => {
+	const first = discord();
+	await linkCall(ownerLink);
+	await linkCall(ownerLink);
+	expect(first).toHaveBeenCalledTimes(2);
+	vi.restoreAllMocks();
+	const otherThread = '666666666666666667';
+	discord(false, friendForum, otherThread);
+	const second = await (await linkCall(friendLink)).json<any>();
+	expect(second.result.structuredContent.post_url).toContain(otherThread);
+	const { results } = await env.disc_tracker_db.prepare('SELECT owner_discord_id FROM applications ORDER BY owner_discord_id').all();
+	expect(results).toEqual([{ owner_discord_id: ownerId }, { owner_discord_id: friendId }]);
+});
+
+it('connects through the SDK with only the URL', async () => {
+	discord();
+	const client = new Client({ name: 'test-link', version: '1.0.0' });
+	const transport = new StreamableHTTPClientTransport(new URL('https://example.com/mcp/' + ownerLink), {
+		fetch: (input, init) => worker.fetch(new Request<unknown, IncomingRequestCfProperties>(input, {
+			method: init?.method, headers: init?.headers, body: init?.body, signal: init?.signal,
+		}), linked, createExecutionContext()),
+	});
+	try {
+		await client.connect(transport);
+		expect((await client.listTools()).tools.map(t => t.name)).toEqual(['add_application']);
+		expect((await client.callTool({ name: 'add_application', arguments: args })).isError).toBeFalsy();
+	} finally {
+		await client.close();
+	}
 });

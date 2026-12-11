@@ -15,7 +15,11 @@ export function isDiscordId(value: unknown): value is string {
 
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export function isApplicationId(value: unknown): value is string {
-	return isDiscordId(value) || (typeof value === 'string' && value.startsWith('mcp:') && uuidV4.test(value.slice(4)));
+	if (isDiscordId(value)) return true;
+	if (typeof value !== 'string' || !value.startsWith('mcp:')) return false;
+	const parts = value.slice(4).split(':');
+	return parts.length === 1 ? uuidV4.test(parts[0])
+		: parts.length === 2 && isDiscordId(parts[0]) && uuidV4.test(parts[1]);
 }
 
 export function applyModal(id: string, ownerId: string) {
