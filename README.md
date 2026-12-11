@@ -41,6 +41,48 @@ the Worker redirect option and correcting the private Forum mapping. M6 `/status
 was merged and the owner confirmed the MVP works. The `/edit` upgrade is also
 merged. Live verification of `/delete` follows its deployment.
 
+## Connect the tracker to ChatGPT with private links
+
+The same `add_application` tool is available at `/mcp/<key>`. Each link is
+tied to one Discord user ID; the Worker looks up that user's Forum in
+`USER_FORUM_MAP`. The agent sends job details only. It cannot select someone
+else's user ID or channel. Whoever has the full URL can add applications for
+that owner, so treat it like a password. Rotate a link by replacing its key in
+`TRACKER_MCP_LINKS` and reconnecting the plugin with the new URL. Removing an
+entry revokes its link. Request URL invocation logging is disabled in Wrangler;
+avoid recording the full URL in external logs or support messages.
+
+After merging, pulling, and running `npm ci` and `npm run deploy`, run this
+from the project folder in PowerShell. Enter your Discord user ID and,
+optionally, your friend's Discord user ID. Both must already be in
+`USER_FORUM_MAP`. This sets the entire links secret; preserve other entries if
+you are rotating only one existing link.
+
+```powershell
+$trackerOwner = Read-Host "Your Discord user ID"
+$trackerFriend = Read-Host "Friend's Discord user ID (optional)"
+$trackerLinks = @{}
+$trackerLinks[$trackerOwner] = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
+if ($trackerFriend -and $trackerFriend -ne $trackerOwner) {
+    $trackerLinks[$trackerFriend] = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
+}
+$trackerLinks | ConvertTo-Json -Compress | npx wrangler secret put TRACKER_MCP_LINKS
+```
+
+To copy your own URL to the clipboard without printing it, replace the Worker
+hostname and run:
+
+```powershell
+"https://YOUR_WORKER.workers.dev/mcp/$($trackerLinks[$trackerOwner])" | Set-Clipboard
+```
+
+Paste it as the Server URL in **Plugins → Add custom MCP server**.
+Choose **No authentication** and create/install the plugin. Each person uses
+their own link in their own plugin. Test by logging a disposable application
+and checking the returned Forum post link. Only give someone their own link;
+configuring a link does not invite or contact them. No new D1 migration or
+Discord command registration is required.
+
 ## Log an application from Codex (optional MCP)
 
 The Worker serves `/mcp` with one tool, `add_application`. It logs an already
@@ -51,9 +93,7 @@ link. Entries created via MCP can be managed with the existing Discord commands.
 The endpoint stays disabled until both optional secrets are set. The token is
 for this tracker only; the Worker uses the configured Discord user ID and the
 existing `USER_FORUM_MAP` to pick the Forum. The caller cannot select an owner.
-The service uses local Codex bearer-token configuration. ChatGPT web plugin
-authentication needs a separate OAuth integration, which this version does not
-provide.
+For ChatGPT web, use the separate private link described above.
 
 After merging and pulling, run `npm ci` and `npm run deploy`. This upgrade
 does not add a migration or Discord command. Migration 0004 from the existing

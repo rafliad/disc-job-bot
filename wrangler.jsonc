@@ -18,7 +18,8 @@
 		"required": ["DISCORD_APPLICATION_ID", "DISCORD_PUBLIC_KEY", "DISCORD_TOKEN", "DISCORD_GUILD_ID", "USER_FORUM_MAP"]
 	},
 	"observability": {
-		"enabled": true
+		"enabled": true,
+		"logs": { "invocation_logs": false }
 	},
 	"upload_source_maps": true
 	/**

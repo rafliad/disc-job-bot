@@ -29,6 +29,7 @@ export default {
 	async fetch(request, env, ctx): Promise<Response> {
 		const path = new URL(request.url).pathname;
 		if (path === '/mcp') return handleTrackerMcp(request, env, ctx);
+		if (path.startsWith('/mcp/')) return handleTrackerMcp(request, env, ctx, path.slice(5));
 		if (path !== '/') {
 			return new Response('Not found', { status: 404 });
 		}
