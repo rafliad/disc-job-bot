@@ -197,3 +197,69 @@ it('connects through the SDK with only the URL', async () => {
 		await client.close();
 	}
 });
+
+const duplicateUrl = 'https://example.com/jobs/42?region=id';
+const freshId = '27bf125f-b895-42d2-9a57-89be345fdf05';
+
+async function seedDuplicate(owner = ownerId, url: string | null = duplicateUrl, post: string | null = thread) {
+	await env.disc_tracker_db.prepare(`INSERT INTO applications
+		(id, owner_discord_id, forum_channel_id, company, position, job_url, discord_thread_id, applied_at)
+		VALUES ('333333333333333331', ?, ?, 'Example Co', 'Engineer', ?, ?, '2026-12-11')`)
+		.bind(owner, owner === ownerId ? forum : friendForum, url, post).run();
+}
+
+it('returns the original post for a matching job URL, even with a fresh request ID or different title', async () => {
+	await seedDuplicate();
+	const mock = discord();
+	const result = (await (await linkCall(ownerLink, {
+		...args, request_id: freshId, company: 'Company renamed', job_url: duplicateUrl.replace('example.com', 'EXAMPLE.COM'),
+	})).json<any>()).result;
+	expect(result.structuredContent).toEqual({
+		application_id: '333333333333333331', post_url: `https://discord.com/channels/${guildId}/${thread}`, outcome: 'duplicate',
+	});
+	expect(mock).not.toHaveBeenCalled();
+});
+
+it('flags a no-URL company and role match, then allows a distinct application after confirmation', async () => {
+	await seedDuplicate();
+	const mock = discord(false, forum, '666666666666666667');
+	const input = { ...args, company: ' example co ', position: ' ENGINEER ' };
+	const possible = (await (await linkCall(ownerLink, input)).json<any>()).result;
+	expect(possible.structuredContent).toMatchObject({ outcome: 'possible_duplicate', post_url: `https://discord.com/channels/${guildId}/${thread}` });
+	expect(mock).not.toHaveBeenCalled();
+	const added = (await (await linkCall(ownerLink, { ...input, confirm_distinct: true })).json<any>()).result;
+	expect(added.isError).toBeFalsy();
+	expect(mock).toHaveBeenCalledTimes(2);
+});
+
+it('does not compare job URLs against another owner’s records', async () => {
+	await seedDuplicate(friendId);
+	const mock = discord(false, forum, '666666666666666667');
+	const result = (await (await linkCall(ownerLink, { ...args, job_url: duplicateUrl })).json<any>()).result;
+	expect(result.structuredContent.post_url).toContain('666666666666666667');
+	expect(mock).toHaveBeenCalledTimes(2);
+});
+
+it('does not merge distinct job URLs sharing a title', async () => {
+	await seedDuplicate();
+	const mock = discord(false, forum, '666666666666666667');
+	const result = (await (await call({ ...args, job_url: duplicateUrl.replace('region=id', 'region=sg') })).json<any>()).result;
+	expect(result.structuredContent.post_url).toContain('666666666666666667');
+	expect(mock).toHaveBeenCalledTimes(2);
+});
+
+it('does not post another copy if a matching URL has an unresolved original save', async () => {
+	await seedDuplicate(ownerId, duplicateUrl, null);
+	const mock = discord();
+	const result = (await (await call({ ...args, job_url: duplicateUrl, confirm_distinct: true })).json<any>()).result;
+	expect(result.isError).toBe(true);
+	expect(result.content[0].text).toContain('333333333333333331');
+	expect(mock).not.toHaveBeenCalled();
+});
+
+it('claims only one row and creates one post for concurrent requests with different UUIDs', async () => {
+	const mock = discord();
+	await Promise.all([call({ ...args, job_url: duplicateUrl }), call({ ...args, request_id: freshId, job_url: duplicateUrl })]);
+	expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM applications').first('n')).toBe(1);
+});

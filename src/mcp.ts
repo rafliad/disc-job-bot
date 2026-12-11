@@ -45,28 +45,30 @@ export async function handleTrackerMcp(request: Request, env: McpEnv, ctx: Execu
 	if (request.method !== 'POST') return new Response('Method not allowed', { status: 405, headers: { Allow: 'POST' } });
 	const server = new McpServer({ name: 'discord-job-tracker', version: '1.0.0' });
 	server.registerTool('add_application', {
-		description: 'Log an already submitted job application in the configured owner’s Discord tracker. Generate a fresh random UUID v4 per application and reuse it on retries of the same submission. This does not apply for the job. Only call when the user asks to log it.',
+		description: 'Log an already submitted job application in the configured owner’s Discord tracker. Generate a fresh random UUID v4 per application and reuse it on retries of the same submission. This does not apply for the job. Only call when the user asks to log it. If a possible duplicate is returned, show the existing post and ask whether this is a separate opening before retrying.',
 		inputSchema: z.strictObject({
 			company: z.string().max(100),
 			position: z.string().max(100),
 			job_url: z.string().max(1000).optional(),
 			notes: z.string().max(2000).optional(),
+			confirm_distinct: z.boolean().optional().describe('For a possible duplicate without a job URL only. Set true only after the user confirms it is a separate opening.'),
 			request_id: z.uuidv4().describe('Random UUID v4 for this submission; reuse on retry.'),
 		}),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-	}, async ({ request_id, ...details }) => {
+	}, async ({ request_id, confirm_distinct, ...details }) => {
 		// Link IDs are namespaced by owner, so the same UUID cannot collide across links.
 		const prefix = link === undefined ? 'mcp:' : `mcp:${user.ownerDiscordId}:`;
 		const validated = validateApplication(prefix + request_id.toLowerCase(), details);
 		if ('error' in validated) return { isError: true, content: [{ type: 'text', text: validated.error }] };
 		try {
-			const save = saveApplication(validated.value, user, env);
+			const save = saveApplication(validated.value, user, env, { confirmDistinct: confirm_distinct === true });
 			// Finish linking the D1 row even if the client disconnects while saving.
 			ctx.waitUntil(save);
 			const result = await save;
 			return {
 				content: [{ type: 'text', text: result.message }],
-				...(result.postUrl ? { structuredContent: { application_id: validated.value.id, post_url: result.postUrl } } : { isError: true }),
+				...(result.postUrl ? { structuredContent: { application_id: result.match?.id ?? validated.value.id, post_url: result.postUrl,
+					...(result.match ? { outcome: result.match.outcome } : {}) } } : { isError: true }),
 			};
 		} catch {
 			return { isError: true, content: [{ type: 'text', text: 'Could not confirm the save. Check the tracker before retrying with the same request ID.' }] };

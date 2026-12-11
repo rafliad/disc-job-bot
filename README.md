@@ -124,6 +124,23 @@ description tells the agent to create it and reuse it for retries of the same
 submission. A different request ID can create a separate entry. If the tool
 reports an uncertain outcome, check the Forum and database before retrying.
 
+### How MCP handles duplicates
+
+- A matching job URL for the same owner returns the existing entry instead of
+  posting again, even with a new request ID. The URL is normalized by the
+  existing input validator; query parameters and fragments are kept because
+  some job boards use them to distinguish openings.
+- Without a URL, a matching company and role is flagged as a possible
+  duplicate. No entry is created. Confirm in chat that it is a separate opening
+  if you want the agent to retry with `confirm_distinct`. This option does not
+  bypass a matching job URL.
+- If an earlier save has not been linked to a Forum post, check it before
+  retrying. The duplicate check is scoped to your tracker account.
+
+After deploying this upgrade, refresh the ChatGPT plugin connection to discover
+the updated tool inputs. No migration, new secret or Discord command
+registration is needed.
+
 ## Deploy and try `/delete`
 
 After merging, run from the project folder:
