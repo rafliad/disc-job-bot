@@ -10,11 +10,17 @@ function postLink(env: Env, threadId: string) {
 	return `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${threadId}`;
 }
 
-type SaveResult = { message: string; postUrl?: string };
+type SaveResult = {
+	message: string;
+	postUrl?: string;
+	match?: { id: string; outcome: 'duplicate' | 'possible_duplicate' };
+};
+type DuplicateCheck = { confirmDistinct: boolean };
+
 const failure = (message: string): SaveResult => ({ message });
 
 /** Claim the application ID before writing to Discord so retries do not create another post. */
-export async function saveApplication(input: ApplicationInput, user: UserForum, env: Env): Promise<SaveResult> {
+export async function saveApplication(input: ApplicationInput, user: UserForum, env: Env, duplicateCheck?: DuplicateCheck): Promise<SaveResult> {
 	const saved = (message: string, threadId: string): SaveResult => {
 		const postUrl = postLink(env, threadId);
 		return { message: message + ' ' + postUrl, postUrl };
@@ -23,13 +29,22 @@ export async function saveApplication(input: ApplicationInput, user: UserForum, 
 	const appliedAt = new Intl.DateTimeFormat('en-CA', {
 		timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit',
 	}).format(new Date());
+	// Preserve query parameters and fragments: some boards use them to identify openings.
+	const jobKey = input.jobUrl;
+	const match = duplicateCheck && (jobKey
+		? { condition: 'job_url = ?', values: [jobKey] }
+		: !duplicateCheck.confirmDistinct
+			? { condition: 'lower(trim(company)) = lower(?) AND lower(trim(position)) = lower(?)', values: [input.company, input.position] }
+			: undefined);
+	const matchQuery = match ? `FROM applications WHERE owner_discord_id = ? AND (${match.condition})` : '';
+	const matchBindings = match ? [user.ownerDiscordId, ...match.values] : [];
 	try {
 		const inserted = await db.prepare(`
 			INSERT INTO applications (id, owner_discord_id, forum_channel_id, company, position, job_url, notes, applied_at)
 			SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
 				SELECT 1 FROM application_deletions WHERE application_id = ? AND state = 'complete'
-			) ON CONFLICT(id) DO NOTHING
-		`).bind(input.id, user.ownerDiscordId, user.forumChannelId, input.company, input.position, input.jobUrl, input.notes, appliedAt, input.id).run();
+			) ${match ? `AND NOT EXISTS (SELECT 1 ${matchQuery})` : ''} ON CONFLICT(id) DO NOTHING
+		`).bind(input.id, user.ownerDiscordId, user.forumChannelId, input.company, input.position, input.jobUrl, input.notes, appliedAt, input.id, ...matchBindings).run();
 		if (inserted.meta.changes === 0) {
 			const existing = await db.prepare('SELECT discord_thread_id, status FROM applications WHERE id = ? AND owner_discord_id = ?')
 				.bind(input.id, user.ownerDiscordId).first<{ discord_thread_id: string | null; status: string }>();
@@ -38,6 +53,19 @@ export async function saveApplication(input: ApplicationInput, user: UserForum, 
 				WHERE application_id = ? AND owner_discord_id = ? AND state = 'complete' LIMIT 1`)
 				.bind(input.id, user.ownerDiscordId).first();
 			if (removed) return failure('This application was deleted. Start a new application if needed.');
+			if (!existing && match) {
+				const found = await db.prepare(`SELECT id, discord_thread_id ${matchQuery}
+					ORDER BY discord_thread_id IS NULL, created_at, id LIMIT 1`)
+					.bind(...matchBindings).first<{ id: string; discord_thread_id: string | null }>();
+				if (found?.discord_thread_id) {
+					const outcome = jobKey ? 'duplicate' : 'possible_duplicate';
+					const message = jobKey
+						? 'This job URL is already in your tracker. No new entry was created.'
+						: 'This company and role may already be in your tracker. No new entry was created. Only retry with confirm_distinct if the user confirms this is a separate opening.';
+					return { ...saved(message, found.discord_thread_id), match: { id: found.id, outcome } };
+				}
+				if (found) return failure(`A matching application is still processing or needs checking. Check its status before creating another. Reference: ${found.id}.`);
+			}
 			return failure(`This application is still processing or needs checking. Do not submit again until checked. Reference: ${input.id}.`);
 		}
 	} catch {
