@@ -113,11 +113,12 @@ Discord command registration is required.
 
 ## Track applications from Codex (optional MCP)
 
-The Worker serves three tools at `/mcp` and on private ChatGPT links:
+The Worker serves four tools at `/mcp` and on private ChatGPT links:
 `add_application` logs an already submitted application in the same D1 table and
-Forum used by `/apply`, `update_application_status` changes its status, and
-`list_applications` shows saved applications. Keep each private URL to yourself:
-anyone with it can view and add entries and change statuses in that tracker.
+Forum used by `/apply`. Use `update_application_status` to change status,
+`list_applications` to view saved entries, and `edit_application` to edit
+details. Keep each private URL to yourself: anyone with it can view and change
+entries in that tracker.
 
 The endpoint stays disabled until both optional secrets are set. The token is
 for this tracker only; the Worker uses the configured Discord user ID and the
@@ -192,6 +193,21 @@ current status, date applied, and a link to the Discord post. Ask for more to
 continue through the list. The tool reads only saved posts in the connected
 tracker and omits application notes. Refresh the existing ChatGPT plugin after
 deploying to discover the tool.
+
+### Edit an application from ChatGPT or Codex
+
+Try “Add ‘requires visa sponsorship’ to my Emirates application notes” or
+“Replace the notes on my Emirates application with ‘sponsorship confirmed.’”
+You can also change the company, position, or job URL, or explicitly clear the
+URL or notes. Omitted fields stay as they are, and status changes still use
+`update_application_status`.
+
+The agent finds the exact application with `list_applications` and asks you to
+choose if multiple entries match. The edit updates the existing Discord post
+and D1. Use the same request ID when retrying the same edit so a note is only
+appended once. If the edit reports a reference and needs checking, follow
+the recovery steps below. Refresh the plugin after deploying; there are no
+new migrations or secrets.
 
 ## Deploy and try `/delete`
 
