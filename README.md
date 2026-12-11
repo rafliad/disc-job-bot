@@ -4,6 +4,34 @@ A private Discord job application tracker for two users. The working MVP uses
 `/apply`, `/status`, separate Discord Forum Channels, and Cloudflare D1. The first
 post-MVP upgrades add `/edit` for corrections and `/delete` for mistaken entries.
 
+## Automatic deployment from GitHub
+
+Merging a pull request into `master` runs **Deploy tracker Worker**. GitHub
+installs the locked dependencies, runs the tests and type checks, then runs
+`npm run deploy` against the existing `tracker-bot` Worker. You can turn off
+your computer after merging.
+
+Before merging the deployment workflow:
+
+1. In Cloudflare, create an API token with the **Edit Cloudflare Workers**
+   template. Restrict its account resources to the account that owns
+   `tracker-bot`. Get that Cloudflare account ID from the dashboard (it is
+   different from the D1 database ID).
+2. In GitHub, under **Settings → Secrets and variables → Actions**, create
+   **repository secrets** called `CLOUDFLARE_ACCOUNT_ID` and
+   `CLOUDFLARE_API_TOKEN`. Keep the existing Discord and MCP secrets in
+   Cloudflare; the workflow does not need copies.
+3. Merge and check **Actions → Deploy tracker Worker**. If you added the
+   secrets afterward, choose **Run workflow** on `master` to deploy the
+   latest commit. Rerunning an older commit will skip deployment.
+
+This workflow deploys Worker code only. If a future PR needs a D1 migration,
+apply it to production before merging the code that requires it. Register new
+Discord commands or refresh the ChatGPT MCP connection when their tool
+definitions change. The older PowerShell deploy instructions below also work
+as a manual fallback.
+
+
 ## Worker and commands
 
 This change implements the Discord Interactions endpoint at the Worker's root URL:
