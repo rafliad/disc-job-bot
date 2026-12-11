@@ -111,21 +111,21 @@ and checking the returned Forum post link. Only give someone their own link;
 configuring a link does not invite or contact them. No new D1 migration or
 Discord command registration is required.
 
-## Log an application from Codex (optional MCP)
+## Track applications from Codex (optional MCP)
 
-The Worker serves `/mcp` with one tool, `add_application`. It logs an already
-submitted application with company, position, optional job URL and notes in the
-same D1 table and Forum used by `/apply`. The result includes the Discord post
-link. Entries created via MCP can be managed with the existing Discord commands.
+The Worker serves two tools at `/mcp` and on private ChatGPT links:
+`add_application` logs an already submitted application in the same D1 table and
+Forum used by `/apply`, and `update_application_status` changes its status.
+Both tools return the Discord post link. Keep each private URL to yourself:
+anyone with it can add entries and change statuses in the associated tracker.
 
 The endpoint stays disabled until both optional secrets are set. The token is
 for this tracker only; the Worker uses the configured Discord user ID and the
 existing `USER_FORUM_MAP` to pick the Forum. The caller cannot select an owner.
 For ChatGPT web, use the separate private link described above.
 
-After merging and pulling, run `npm ci` and `npm run deploy`. This upgrade
-does not add a migration or Discord command. Migration 0004 from the existing
-delete upgrade must already be applied.
+The GitHub Actions workflow deploys Worker changes on pushes to `master`.
+Apply migrations through 0004 when setting up a fresh database.
 
 In PowerShell, from the project folder:
 
@@ -168,6 +168,21 @@ reports an uncertain outcome, check the Forum and database before retrying.
 After deploying this upgrade, refresh the ChatGPT plugin connection to discover
 the updated tool inputs. No migration, new secret or Discord command
 registration is needed.
+
+### Update a status from ChatGPT or Codex
+
+Ask the tracker to “Move my Example Co Engineer application to Interview.”
+The tool matches a company and optionally a role, or accepts an exact
+application ID. If several posts match, it asks you to pick one. The agent
+uses the exact ID for the update so a retry cannot accidentally select a
+different entry. The update changes the Forum tag, post details, and D1,
+and adds a status history reply. Repeating the current status does not add
+a history reply.
+
+Use the same statuses as `/status`: Applied, Screening, Assessment, Interview,
+Offer, Rejected, and Withdrawn. When a deployment adds this tool, refresh the
+existing ChatGPT plugin or start a new Codex session to discover it. No new
+secrets, migrations, or Discord commands are needed.
 
 ## Deploy and try `/delete`
 
