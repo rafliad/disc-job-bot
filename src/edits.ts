@@ -49,22 +49,61 @@ export async function openEdit(app: string, user: UserForum, id: string, env: En
 	} catch { return privateReply('Database could not open this edit form. Check the migration, then run /edit again.'); }
 }
 
-export async function saveEdit(input: EditInput, user: UserForum, env: Env): Promise<string> {
+type EditResult =
+	| { outcome: 'updated' | 'unchanged' | 'already_completed'; message: string; postUrl: string }
+	| { outcome: 'failed'; message: string };
+
+const failed = (message: string): EditResult => ({ outcome: 'failed', message });
+
+export async function editSavedApplication(
+	app: string, id: string, user: UserForum, env: Env, resolve: (details: Details) => { value: ApplicationInput } | { error: string },
+): Promise<EditResult> {
+	// Both Discord forms and MCP store the original snapshot. On retry, append
+	// is computed from that snapshot instead of the possibly updated notes.
+	await env.disc_tracker_db.prepare(`INSERT INTO application_edits (id, application_id, base_version, before_details)
+		SELECT ?, id, details_version, json_object('company', company, 'position', position, 'jobUrl', job_url, 'notes', notes)
+		FROM applications WHERE id = ? AND owner_discord_id = ? AND forum_channel_id = ? AND discord_thread_id IS NOT NULL
+		ON CONFLICT(id) DO NOTHING`).bind(id, app, user.ownerDiscordId, user.forumChannelId).run();
+	return saveEdit(id, user, env, { app, resolve });
+}
+
+async function saveEdit(
+	id: string, user: UserForum, env: Env,
+	source: { details: ApplicationInput } | { app: string; resolve: (details: Details) => { value: ApplicationInput } | { error: string } },
+): Promise<EditResult> {
 	const db = env.disc_tracker_db;
-	const id = input.formId;
 	const owner = user.ownerDiscordId;
 	let row: EditRow;
-	const after = encodeDetails(input.details);
+	let details: ApplicationInput;
+	let after: string;
+	let link: string;
 	try {
 		const found = await db.prepare(`SELECT a.*, e.application_id, e.base_version, e.before_details, e.after_details, e.state
 			FROM application_edits e JOIN applications a ON a.id = e.application_id
 			WHERE e.id = ? AND a.owner_discord_id = ? AND a.forum_channel_id = ?`)
 			.bind(id, owner, user.forumChannelId).first<EditRow>();
-		if (!found || !isDiscordId(found.discord_thread_id) || !isStatus(found.status)) return 'This edit form is unavailable. Run /edit again and choose one of your saved applications.';
+		if (!found || !isDiscordId(found.discord_thread_id) || !isStatus(found.status) ||
+			('app' in source && source.app !== found.application_id))
+			return failed('That application or edit request is unavailable. Choose one of your saved applications.');
 		row = found;
-		if (row.state === 'complete') return `This edit was already completed. https://discord.com/channels/${env.DISCORD_GUILD_ID}/${row.discord_thread_id}`;
-		if (row.state === 'failed') return 'This edit attempt did not complete. Check the application, then run /edit again.';
-		if (row.state !== 'open') return checking(id);
+		link = `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${row.discord_thread_id}`;
+		if (row.state === 'failed') return failed('This edit attempt did not complete. Check the application before trying again.');
+		if (row.state !== 'open' && row.state !== 'complete') return failed(checking(id));
+		if ('resolve' in source) {
+			const before = snapshot(row.before_details);
+			if (!before) return failed('The saved edit details need checking.');
+			const resolved = source.resolve(before);
+			if ('error' in resolved) return failed(resolved.error);
+			details = resolved.value;
+		} else {
+			details = source.details;
+		}
+		after = encodeDetails(details);
+		if (row.state === 'complete') {
+			if ('app' in source && after !== row.after_details) return failed('This request ID was already used for a different edit.');
+			return { outcome: 'already_completed', message: `This edit was already completed. ${link}`, postUrl: link };
+		}
+
 		const rejected = async (stage: string) => {
 			// A rejected form stays terminal: later redelivery must not undo a newer edit.
 			await db.prepare(`UPDATE application_edits SET state = 'failed', failure_stage = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -72,7 +111,7 @@ export async function saveEdit(input: EditInput, user: UserForum, env: Env): Pro
 				AND a.owner_discord_id = ? AND a.forum_channel_id = ?)`).bind(stage,id,owner,user.forumChannelId).run();
 			const latest = await db.prepare('SELECT status_change_id FROM applications WHERE id = ? AND owner_discord_id = ? AND forum_channel_id = ?')
 				.bind(row.id, owner, user.forumChannelId).first<{ status_change_id: string | null }>();
-			return latest?.status_change_id ? checking(latest.status_change_id) : 'The application changed or another change was processing. Run /edit again to load the latest details.';
+			return failed(latest?.status_change_id ? checking(latest.status_change_id) : 'The application changed or another change was processing. Check the latest details before starting a new edit.');
 		};
 		if (row.status_change_id) return await rejected('busy');
 		if (row.details_version !== row.base_version) return await rejected('stale');
@@ -89,9 +128,8 @@ export async function saveEdit(input: EditInput, user: UserForum, env: Env): Pro
 				.bind(id,row.id,owner,user.forumChannelId,row.base_version,row.status,row.discord_thread_id,id,row.id),
 		]);
 		if (claimed.some(result => result.meta.changes !== 1)) return await rejected('claim_lost');
-	} catch { return 'Database could not start this edit. Check the migration and application before retrying.'; }
+	} catch { return failed('Database could not start this edit. Check the migration and application before retrying.'); }
 
-	const link = `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${row.discord_thread_id}`;
 	const changed = after !== encodeDetails(detailsOf(row));
 	let stage = 'preflight';
 	let mutating = false;
@@ -116,10 +154,10 @@ export async function saveEdit(input: EditInput, user: UserForum, env: Env): Pro
 				.bind(JSON.stringify({...metadata,name:thread.name}),id,owner,id).run();
 			if (saved.meta.changes !== 1) throw new EditError('Database could not record the original post state. Check the application before retrying.');
 			stage = 'rename'; mutating = true;
-			await request(`/channels/${row.discord_thread_id}`,'PATCH',{ name:applicationTitle(input.details), archived:false, ...(metadata.locked?{locked:false}:{}) });
+			await request(`/channels/${row.discord_thread_id}`,'PATCH',{ name:applicationTitle(details), archived:false, ...(metadata.locked?{locked:false}:{}) });
 			stage = 'starter_update';
 			await request(`/channels/${row.discord_thread_id}/messages/${row.discord_thread_id}`,'PATCH',{
-				embeds:[applicationEmbed({...input.details,id:row.id},row.applied_at,row.status)],allowed_mentions:noMentions,
+				embeds:[applicationEmbed({...details,id:row.id},row.applied_at,row.status)],allowed_mentions:noMentions,
 			});
 			if (metadata.archived || metadata.locked) {
 				stage = 'restore'; await request(`/channels/${row.discord_thread_id}`,'PATCH',metadata);
@@ -135,11 +173,13 @@ export async function saveEdit(input: EditInput, user: UserForum, env: Env): Pro
 				updated_at = CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE updated_at END
 				WHERE id = ? AND owner_discord_id = ? AND forum_channel_id = ? AND status_change_id = ? AND details_version = ? AND status = ?
 				AND EXISTS (SELECT 1 FROM application_edits WHERE id = ? AND application_id = ? AND state = 'complete')`)
-				.bind(input.details.company,input.details.position,input.details.jobUrl,input.details.notes,changed?1:0,changed?1:0,
+				.bind(details.company,details.position,details.jobUrl,details.notes,changed?1:0,changed?1:0,
 					row.id,owner,user.forumChannelId,id,row.base_version,row.status,id,row.id),
 		]);
 		if (committed.some(result => result.meta.changes !== 1)) throw new Error('Commit did not match claim');
-		return changed ? `Application updated. ${link}` : `No changes to save. ${link}`;
+		return changed
+			? { outcome: 'updated', message: `Application updated. ${link}`, postUrl: link }
+			: { outcome: 'unchanged', message: `No changes to save. ${link}`, postUrl: link };
 	} catch (error) {
 		try {
 			const statements = [db.prepare(`UPDATE application_edits SET state = ?, failure_stage = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -149,15 +189,15 @@ export async function saveEdit(input: EditInput, user: UserForum, env: Env): Pro
 			if (!mutating) statements.push(db.prepare(`UPDATE applications SET status_change_id = NULL WHERE id = ? AND owner_discord_id = ? AND status_change_id = ?
 				AND EXISTS (SELECT 1 FROM application_edits WHERE id = ? AND application_id = ? AND state = 'failed')`).bind(row.id,owner,id,id,row.id));
 			await db.batch(statements);
-		} catch { return `The edit needs database checking. Do not repeat it. ${link} Reference: ${id}.`; }
-		if (mutating) return `The edit did not fully complete; Discord may be partly updated. Do not repeat it until checked. ${link} Reference: ${id}.`;
-		return error instanceof EditError ? error.message : 'Could not read your Forum post. Check bot access, then run /edit again.';
+		} catch { return failed(`The edit needs database checking. Do not repeat it. ${link} Reference: ${id}.`); }
+		if (mutating) return failed(`The edit did not fully complete; Discord may be partly updated. Do not repeat it until checked. ${link} Reference: ${id}.`);
+		return failed(error instanceof EditError ? error.message : 'Could not read your Forum post. Check bot access before trying again.');
 	}
 }
 
 export async function completeEdit(input: EditInput, user: UserForum, token: string, env: Env): Promise<void> {
 	let content: string;
-	try { content = await saveEdit(input,user,env); }
+	try { content = (await saveEdit(input.formId,user,env,{ details: input.details })).message; }
 	catch { content = checking(input.formId); }
 	await editPrivateReply(content,token,env,'edit',3000);
 }

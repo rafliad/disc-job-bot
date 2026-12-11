@@ -45,7 +45,7 @@ it('initializes and exposes the tracker tools', async () => {
 	const init = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
 	expect(init.status).toBe(200);
 	expect((await init.json<any>()).result.serverInfo.name).toBe('discord-job-tracker');
-	expect((await (await rpc('tools/list')).json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
+	expect((await (await rpc('tools/list')).json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications', 'edit_application']);
 });
 
 it.each([{...args, owner_id: '222222222222222222'}, {...args, job_url: 'javascript:alert(1)'}, {...args, company: ' ' }])
@@ -107,7 +107,7 @@ it('connects and calls the write tool through the MCP SDK client', async () => {
 	});
 	try {
 		await client.connect(transport);
-		expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
+		expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['add_application', 'update_application_status', 'list_applications', 'edit_application']);
 		const result = await client.callTool({ name: 'add_application', arguments: args });
 		expect(result.isError).toBeFalsy();
 		expect(result.structuredContent).toMatchObject({ post_url: `https://discord.com/channels/${guildId}/${thread}` });
@@ -148,7 +148,7 @@ it.each([[ownerLink, ownerId, forum], [friendLink, friendId, friendForum]])(
 	'uses the owner of the private URL without an Authorization header', async (key, owner, targetForum) => {
 		const mock = discord(false, targetForum);
 		const tools = await rpc('tools/list', undefined, '', linked, '/mcp/' + key);
-		expect((await tools.json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
+		expect((await tools.json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications', 'edit_application']);
 		const response = await linkCall(key);
 		expect((await response.json<any>()).result.structuredContent.post_url).toContain(thread);
 		expect(mock).toHaveBeenCalledTimes(2);
@@ -191,7 +191,7 @@ it('connects through the SDK with only the URL', async () => {
 	});
 	try {
 		await client.connect(transport);
-		expect((await client.listTools()).tools.map(t => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
+		expect((await client.listTools()).tools.map(t => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications', 'edit_application']);
 		expect((await client.callTool({ name: 'add_application', arguments: args })).isError).toBeFalsy();
 	} finally {
 		await client.close();
@@ -436,4 +436,84 @@ it('returns the latest ten by default, then pages without repeats, including at 
 	const last = (await listApplications({ cursor: first.next_cursor })).result.structuredContent;
 	expect(last.applications.map((a: any) => a.application_id)).toEqual([seeded[1].id, seeded[0].id]);
 	expect(last.next_cursor).toBeUndefined();
+});
+
+async function editApplication(patch: object, key = ownerLink, requestId = freshId) {
+	const response = await rpc('tools/call', { name: 'edit_application', arguments: {
+		application_id: statusId, request_id: requestId, ...patch,
+	} }, '', linked, '/mcp/' + key);
+	return response.json<any>();
+}
+
+function mockDiscordEdit() {
+	return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+		const path = new URL(String(input)).pathname;
+		if (init?.method === 'GET' && path.endsWith('/channels/' + forum))
+			return Response.json({ id: forum, guild_id: guildId, type: 15 });
+		if (init?.method === 'GET' && path.endsWith('/channels/' + thread))
+			return Response.json({ id: thread, guild_id: guildId, type: 11, parent_id: forum, name: 'Example Co — Engineer',
+				thread_metadata: { archived: false, locked: false } });
+		if (init?.method === 'PATCH' && path.endsWith('/' + thread)) return Response.json({});
+		throw new Error('Unexpected Discord request');
+	});
+}
+
+it('appends to existing notes and edits only supplied details; the same request cannot append twice', async () => {
+	await seedDuplicate();
+	await env.disc_tracker_db.prepare("UPDATE applications SET notes = 'Original note', status = 'Interview'").run();
+	const mock = mockDiscordEdit();
+	const input = { position: 'Senior Engineer', notes: { action: 'append', text: 'Visa sponsorship needed' } };
+	expect((await editApplication(input)).result.structuredContent).toMatchObject({ outcome: 'updated', application_id: statusId });
+	expect((await editApplication(input)).result.structuredContent).toMatchObject({ outcome: 'already_completed' });
+	expect((await editApplication({ position: 'Other role' })).result.isError).toBe(true);
+	expect(mock).toHaveBeenCalledTimes(4);
+	const patch = mock.mock.calls.find(([url, init]) => String(url).includes('/messages/') && init?.method === 'PATCH');
+	expect(JSON.parse(String(patch?.[1]?.body)).embeds[0]).toMatchObject({
+		title: 'Example Co — Senior Engineer', description: 'Original note\nVisa sponsorship needed',
+		fields: expect.arrayContaining([{ name: 'Status', value: 'Interview', inline: true }]),
+	});
+	expect(await env.disc_tracker_db.prepare('SELECT company, position, notes, job_url, status, details_version FROM applications').first()).toEqual({
+		company: 'Example Co', position: 'Senior Engineer', notes: 'Original note\nVisa sponsorship needed',
+		job_url: duplicateUrl, status: 'Interview', details_version: 1,
+	});
+});
+
+it('can replace notes explicitly or clear the job URL, while rejecting invalid or empty edits before Discord writes', async () => {
+	await seedDuplicate();
+	await env.disc_tracker_db.prepare("UPDATE applications SET notes = 'Original note'").run();
+	const mock = mockDiscordEdit();
+	for (const input of [{}, { notes: { action: 'append', text: 'x'.repeat(2000) } }, { job_url: 'file:///tmp/job' }, { status: 'Offer' }]) {
+		const response = await editApplication(input, ownerLink, '250bb0b2-d5a5-40c4-8a6a-b1cd06063030');
+		expect(Boolean(response.error || response.result?.isError)).toBe(true);
+	}
+	expect(mock).not.toHaveBeenCalled();
+	expect((await editApplication({ notes: { action: 'replace', text: 'New note' }, job_url: null })).result.structuredContent)
+		.toMatchObject({ outcome: 'updated' });
+	expect(await env.disc_tracker_db.prepare('SELECT notes, job_url FROM applications').first()).toEqual({ notes: 'New note', job_url: null });
+});
+
+it('cannot edit an application belonging to another tracker, even with its exact ID', async () => {
+	await seedDuplicate(friendId);
+	const mock = mockDiscordEdit();
+	expect((await editApplication({ company: 'New company' })).result.isError).toBe(true);
+	expect(mock).not.toHaveBeenCalled();
+	expect(await env.disc_tracker_db.prepare('SELECT company FROM applications').first('company')).toBe('Example Co');
+	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM application_edits').first('n')).toBe(0);
+});
+
+it('does not report success or retry Discord writes after a partial edit', async () => {
+	await seedDuplicate();
+	await env.disc_tracker_db.prepare("UPDATE applications SET notes = 'Original note'").run();
+	const mock = mockDiscordEdit();
+	const original = mock.getMockImplementation()!;
+	mock.mockImplementation((input, init) => String(input).includes('/messages/') && init?.method === 'PATCH'
+		? Promise.resolve(new Response(null, { status: 500 })) : original(input, init));
+	const input = { notes: { action: 'append', text: 'New note' } };
+	const failure = (await editApplication(input)).result;
+	expect(failure.isError).toBe(true);
+	expect(failure.content[0].text).toContain('Discord may be partly updated');
+	expect((await editApplication(input)).result.isError).toBe(true);
+	expect(mock).toHaveBeenCalledTimes(4);
+	expect(await env.disc_tracker_db.prepare('SELECT notes FROM applications').first('notes')).toBe('Original note');
+	expect(await env.disc_tracker_db.prepare('SELECT state FROM application_edits').first('state')).toBe('needs_check');
 });
