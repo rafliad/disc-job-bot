@@ -41,11 +41,11 @@ it('keeps the route disabled without configuration and rejects missing or incorr
 	expect((await rpc('tools/list', undefined, 'Bearer ' + '1'.repeat(64))).status).toBe(401);
 });
 
-it('initializes and exposes both tracker tools', async () => {
+it('initializes and exposes the tracker tools', async () => {
 	const init = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
 	expect(init.status).toBe(200);
 	expect((await init.json<any>()).result.serverInfo.name).toBe('discord-job-tracker');
-	expect((await (await rpc('tools/list')).json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status']);
+	expect((await (await rpc('tools/list')).json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
 });
 
 it.each([{...args, owner_id: '222222222222222222'}, {...args, job_url: 'javascript:alert(1)'}, {...args, company: ' ' }])
@@ -107,7 +107,7 @@ it('connects and calls the write tool through the MCP SDK client', async () => {
 	});
 	try {
 		await client.connect(transport);
-		expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['add_application', 'update_application_status']);
+		expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
 		const result = await client.callTool({ name: 'add_application', arguments: args });
 		expect(result.isError).toBeFalsy();
 		expect(result.structuredContent).toMatchObject({ post_url: `https://discord.com/channels/${guildId}/${thread}` });
@@ -148,7 +148,7 @@ it.each([[ownerLink, ownerId, forum], [friendLink, friendId, friendForum]])(
 	'uses the owner of the private URL without an Authorization header', async (key, owner, targetForum) => {
 		const mock = discord(false, targetForum);
 		const tools = await rpc('tools/list', undefined, '', linked, '/mcp/' + key);
-		expect((await tools.json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status']);
+		expect((await tools.json<any>()).result.tools.map((t: any) => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
 		const response = await linkCall(key);
 		expect((await response.json<any>()).result.structuredContent.post_url).toContain(thread);
 		expect(mock).toHaveBeenCalledTimes(2);
@@ -191,7 +191,7 @@ it('connects through the SDK with only the URL', async () => {
 	});
 	try {
 		await client.connect(transport);
-		expect((await client.listTools()).tools.map(t => t.name)).toEqual(['add_application', 'update_application_status']);
+		expect((await client.listTools()).tools.map(t => t.name)).toEqual(['add_application', 'update_application_status', 'list_applications']);
 		expect((await client.callTool({ name: 'add_application', arguments: args })).isError).toBeFalsy();
 	} finally {
 		await client.close();
@@ -380,4 +380,60 @@ it('cannot retarget an exact update retry after its application is removed', asy
 		.toMatchObject({ outcome: 'matched', match: { application_id: secondId } });
 	expect(mock).not.toHaveBeenCalled();
 	expect(await env.disc_tracker_db.prepare('SELECT count(*) AS n FROM status_changes').first('n')).toBe(0);
+});
+
+async function listApplications(input: object = {}, key = ownerLink) {
+	const response = await rpc('tools/call', { name: 'list_applications', arguments: input }, '', linked, '/mcp/' + key);
+	return response.json<any>();
+}
+
+async function seedListRow(n: number, options: { owner?: string; channel?: string; company?: string; pending?: boolean; status?: string; time?: string } = {}) {
+	const id = String(1000000000000000000n + BigInt(n));
+	const post = String(6000000000000000000n + BigInt(n));
+	await env.disc_tracker_db.prepare(`INSERT INTO applications
+		(id, owner_discord_id, forum_channel_id, company, position, status, discord_thread_id, applied_at, created_at, notes, job_url)
+		VALUES (?, ?, ?, ?, 'Engineer', ?, ?, '2026-12-11', ?, 'Private notes', 'https://example.com/private')`)
+		.bind(id, options.owner ?? ownerId, options.channel ?? forum, options.company ?? 'Example Co', options.status ?? 'Applied',
+			options.pending ? null : post, options.time ?? '2026-12-11T08:00:00.000Z').run();
+	return { id, post };
+}
+
+it('lists only completed records for the owner and Forum of each private link', async () => {
+	const mine = await seedListRow(1);
+	const theirs = await seedListRow(2, { owner: friendId, channel: friendForum });
+	await seedListRow(3, { channel: friendForum });
+	await seedListRow(4, { pending: true });
+	const mock = discord();
+	const result = (await listApplications()).result;
+	expect(result.structuredContent).toEqual({ applications: [{
+		application_id: mine.id, company: 'Example Co', position: 'Engineer', status: 'Applied', applied_at: '2026-12-11',
+		post_url: `https://discord.com/channels/${guildId}/${mine.post}`,
+	}] });
+	expect(JSON.parse(result.content[1].text)).toEqual(result.structuredContent);
+	expect((await listApplications({}, friendLink)).result.structuredContent.applications.map((a: any) => a.application_id)).toEqual([theirs.id]);
+	expect(mock).not.toHaveBeenCalled();
+});
+
+it('combines literal company and exact status filters, and rejects invalid or owner-selecting inputs', async () => {
+	const chosen = await seedListRow(1, { company: 'Emirates 100%', status: 'Interview' });
+	await seedListRow(2, { company: 'Emirates 100X', status: 'Interview' });
+	await seedListRow(3, { company: 'Emirates 100%' });
+	expect((await listApplications({ company: ' EMIRATES 100% ', status: 'Interview' })).result.structuredContent.applications)
+		.toMatchObject([{ application_id: chosen.id }]);
+	expect((await listApplications({ status: 'Offer' })).result.structuredContent).toEqual({ applications: [] });
+	for (const input of [{ limit: 26 }, { status: 'Unknown' }, { owner_id: friendId }]) {
+		const response = await listApplications(input);
+		expect(Boolean(response.error || response.result?.isError)).toBe(true);
+	}
+});
+
+it('returns the latest ten by default, then pages without repeats, including at tied timestamps', async () => {
+	const seeded = [];
+	for (let i = 1; i <= 11; i++) seeded.push(await seedListRow(i));
+	const newest = await seedListRow(0, { time: '2026-12-11T08:30:00.000Z' });
+	const first = (await listApplications()).result.structuredContent;
+	expect(first.applications.map((a: any) => a.application_id)).toEqual([newest.id, ...seeded.slice(2).reverse().map(a => a.id)]);
+	const last = (await listApplications({ cursor: first.next_cursor })).result.structuredContent;
+	expect(last.applications.map((a: any) => a.application_id)).toEqual([seeded[1].id, seeded[0].id]);
+	expect(last.next_cursor).toBeUndefined();
 });

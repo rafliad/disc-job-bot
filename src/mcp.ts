@@ -5,6 +5,7 @@ import { isRecord, validateApplication } from './apply-form';
 import { saveApplication } from './applications';
 import { forumForOwner } from './authorization';
 import { registerMcpStatus } from './mcp-status';
+import { registerMcpList } from './mcp-list';
 
 // Optional secrets: existing Discord deployments do not need to enable MCP.
 export type McpEnv = Env & { TRACKER_MCP_TOKEN?: string; TRACKER_MCP_OWNER_ID?: string; TRACKER_MCP_LINKS?: string };
@@ -76,6 +77,7 @@ export async function handleTrackerMcp(request: Request, env: McpEnv, ctx: Execu
 		}
 	});
 	registerMcpStatus(server, user, env, ctx);
+	registerMcpList(server, user, env);
 	const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true, maxRequestBodySize: 32 * 1024 });
 	await server.connect(transport);
 	return transport.handleRequest(request);
